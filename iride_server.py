@@ -495,6 +495,34 @@ def laeuft_schon(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+TLS_ZEITLIMIT_S = 15   # Handshake und jedes einzelne Lesen/Schreiben; danach gibt der Thread die Verbindung auf
+
+
+class TLSServer(ThreadingHTTPServer):
+    """HTTPS mit Handshake im Thread der Verbindung, nicht in accept().
+
+    Ist der lauschende Socket selbst gewrappt, läuft der TLS-Handshake in serve_forever: Ein Gerät, das eine
+    Verbindung öffnet, aber den Handshake nicht beendet, hält dann den ganzen HTTPS-Server an."""
+
+    def __init__(self, adresse, handler, kontext: ssl.SSLContext):
+        super().__init__(adresse, handler)
+        self.kontext = kontext
+
+    def finish_request(self, request, client_address):
+        request.settimeout(TLS_ZEITLIMIT_S)
+        try:
+            tls = self.kontext.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return   # Handshake gescheitert oder Zeitlimit: nur diese Verbindung ist betroffen
+        try:
+            self.RequestHandlerClass(tls, client_address, self)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--http-port", type=int, default=8765)
@@ -523,10 +551,9 @@ def main() -> None:
         namen = list(dict.fromkeys(HOSTNAMEN + [ip, "localhost", "127.0.0.1", socket.gethostname()]))
         ca_laden()
         crt, key = server_zertifikat(namen, a.neues_zertifikat)
-        https = ThreadingHTTPServer((adresse, a.https_port), Handler)
         kontext = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         kontext.load_cert_chain(crt, key)
-        https.socket = kontext.wrap_socket(https.socket, server_side=True)
+        https = TLSServer((adresse, a.https_port), Handler, kontext)
         threading.Thread(target=https.serve_forever, daemon=True).start()
         print(f"Tablet (WLAN):  https://{ip}:{a.https_port}/")
         print(f"CA fürs Tablet: http://{ip}:{a.http_port}/ca.crt")
